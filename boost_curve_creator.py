@@ -47,12 +47,19 @@ def layer_gain(x, layer):
     if (not all(math.isfinite(v) for v in (
             layer.StrongContrastLimitStart, layer.StrongContrastLimitEnd,
             layer.StrongContrastLimitMinSlope))
-            or not 0 <= layer.StrongContrastLimitStart < layer.StrongContrastLimitEnd
+            or not 0 <= layer.StrongContrastLimitStart <= layer.StrongContrastLimitEnd
             or not 0 <= layer.StrongContrastLimitMinSlope <= 1):
-        raise ValueError("Require 0 <= start x < end x and 0 <= minimum slope <= 1, all finite.")
+        raise ValueError("Require 0 <= start x <= end x and 0 <= minimum slope <= 1, all finite.")
     magnitude = np.abs(np.asarray(x, dtype=np.float64))
     if not np.all(np.isfinite(magnitude)):
         raise ValueError("Detail values must be finite.")
+    if layer.StrongContrastLimitStart == layer.StrongContrastLimitEnd:
+        ratio = np.divide(
+            layer.StrongContrastLimitStart, magnitude, out=np.ones_like(magnitude),
+            where=magnitude > layer.StrongContrastLimitStart)
+        gain = (layer.StrongContrastLimitMinSlope
+                + (1 - layer.StrongContrastLimitMinSlope) * ratio)
+        return np.where(magnitude <= layer.StrongContrastLimitStart, 1.0, gain)
     # Clip before division to avoid overflow for huge inputs and narrow spans.
     position = np.clip(magnitude, layer.StrongContrastLimitStart, layer.StrongContrastLimitEnd)
     t = ((position - layer.StrongContrastLimitStart)
@@ -82,7 +89,7 @@ def limit_weak_positions(layer, maximum):
 
 
 def adjust_control(layer, key, value, maximum):
-    """Set the floor or move one endpoint, nudging its partner if needed."""
+    """Set the floor or endpoint; moving the start may raise the end, not vice versa."""
     if key not in ("StrongContrastLimitStart", "StrongContrastLimitEnd",
                    "StrongContrastLimitMinSlope"):
         raise ValueError("Unknown control.")
@@ -97,8 +104,8 @@ def adjust_control(layer, key, value, maximum):
         start = min(max(value, 0.0), maximum - gap)
         end = max(end, start + gap)
     else:
-        end = min(max(value, gap), maximum)
-        start = min(start, end - gap)
+        end = min(max(value, 0.0), maximum)
+        end = max(end, start)
     adjusted = replace(layer, StrongContrastLimitStart=start, StrongContrastLimitEnd=end)
     return limit_weak_positions(adjusted, start)
 
@@ -666,6 +673,15 @@ def self_test():
     assert np.all(gain[np.abs(x) <= 2] == 1)
     np.testing.assert_allclose(np.abs(x) * gain, [3, 3, 2.8125, 2, 0, 2, 2.8125, 3, 3])
     assert layer_gain(3, layer) == 0.9375
+    collapsed = Layer(StrongContrastLimitStart=2, StrongContrastLimitEnd=2,
+                      StrongContrastLimitMinSlope=0.25)
+    np.testing.assert_allclose(layer_gain([0, 2, 3, 4], collapsed),
+                               [1, 1, 0.75, 0.625])
+    crossed_end = adjust_control(layer, "StrongContrastLimitEnd", 1, 4)
+    assert crossed_end.StrongContrastLimitStart == layer.StrongContrastLimitStart
+    assert crossed_end.StrongContrastLimitEnd == crossed_end.StrongContrastLimitStart
+    np.testing.assert_allclose(
+        np.array([2, 3, 4]) * layer_gain([2, 3, 4], crossed_end), [2, 2, 2])
     weak_layer = Layer()
     weak_values = np.linspace(0, 8, 10001)
     weak_gain = weak_boost_gain(weak_values, weak_layer)
@@ -732,7 +748,7 @@ def self_test():
             for value in (0, maximum, maximum / 2, -maximum, maximum * 2):
                 current = adjust_control(current, key, value, maximum)
                 assert (0 <= current.StrongContrastLimitStart
-                        < current.StrongContrastLimitEnd <= maximum)
+                        <= current.StrongContrastLimitEnd <= maximum)
                 assert current.WeakContrastBoostEndPosition <= current.StrongContrastLimitStart
                 if current.StrongContrastLimitStart > 0:
                     assert 0 < current.WeakContrastBoostPeakPosition < current.WeakContrastBoostEndPosition
@@ -742,7 +758,7 @@ def self_test():
                     [current.StrongContrastLimitStart, current.StrongContrastLimitEnd], current)
                 assert endpoint_gain[0] == 1
                 assert 0 < endpoint_gain[1] <= 1
-    for invalid in (Layer(2, 2), Layer(4, 2), Layer(-1, 2), Layer(0, math.inf)):
+    for invalid in (Layer(4, 2), Layer(-1, 2), Layer(0, math.inf)):
         try:
             layer_gain(x, invalid)
         except ValueError:
