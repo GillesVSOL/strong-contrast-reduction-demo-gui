@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone contrast reduction explorer with a minimum gain (Python 3.10+).
+"""Standalone contrast reduction explorer with a minimum slope (Python 3.10+).
 
 Install: python -m pip install customtkinter matplotlib numpy
 Run:     python layer_contrast_gui.py
@@ -9,12 +9,14 @@ Plots independent detail-layer response curves, not an image decomposition.
 No VSOLImage dependency. No percentile normalization. All magnitudes are raw.
 Global sliders SET the corresponding parameter on every active layer.
 Vertical sliders are grouped by parameter, with ALL followed by each layer.
-Each layer has three parameters: unity_x, minimum_x, and min_gain.
-Output slope is 1 through unity_x and min_gain from minimum_x onward, with
+Each layer has three parameters: StrongContrastLimitStart,
+StrongContrastLimitEnd, and StrongContrastLimitMinSlope.
+Output slope is 1 through StrongContrastLimitStart and
+StrongContrastLimitMinSlope from StrongContrastLimitEnd onward, with
 a cubic smoothstep transition between them. Integrating this nonnegative
-slope prevents contrast reversal. min_gain ranges from 0 to 1; zero gives
+slope prevents contrast reversal. StrongContrastLimitMinSlope ranges from 0 to 1; zero gives
 saturation, not zero output. The plotted gain is output / input, whose
-asymptotic value is min_gain.
+asymptotic value is StrongContrastLimitMinSlope.
 """
 
 from dataclasses import dataclass, asdict
@@ -27,54 +29,63 @@ import numpy as np
 
 @dataclass
 class Layer:
-    unity_x: float = 2.0
-    minimum_x: float = 4.0
-    min_gain: float = 0.0
+    StrongContrastLimitStart: float = 2.0
+    StrongContrastLimitEnd: float = 4.0
+    StrongContrastLimitMinSlope: float = 0.0
 
 
 def layer_gain(x, layer):
     """Return output/input gain by integrating a nonnegative output slope.
 
-    t = clip((abs(x) - unity_x) / (minimum_x - unity_x), 0, 1)
-    slope = min_gain + (1 - min_gain) * (1 - 3*t**2 + 2*t**3)
-    Its integral has a linear tail with slope min_gain and no reversal.
+    t = clip((abs(x) - StrongContrastLimitStart) /
+             (StrongContrastLimitEnd - StrongContrastLimitStart), 0, 1)
+    slope = (StrongContrastLimitMinSlope
+             + (1 - StrongContrastLimitMinSlope) * (1 - 3*t**2 + 2*t**3))
+    Its integral has a linear tail with slope StrongContrastLimitMinSlope and no reversal.
     At zero, gain is defined by its limit, 1. Signed output is x * gain.
     """
-    if (not all(math.isfinite(v) for v in (layer.unity_x, layer.minimum_x, layer.min_gain))
-            or not 0 <= layer.unity_x < layer.minimum_x
-            or not 0 <= layer.min_gain <= 1):
-        raise ValueError("Require 0 <= start x < end x and 0 <= minimum gain <= 1, all finite.")
+    if (not all(math.isfinite(v) for v in (
+            layer.StrongContrastLimitStart, layer.StrongContrastLimitEnd,
+            layer.StrongContrastLimitMinSlope))
+            or not 0 <= layer.StrongContrastLimitStart < layer.StrongContrastLimitEnd
+            or not 0 <= layer.StrongContrastLimitMinSlope <= 1):
+        raise ValueError("Require 0 <= start x < end x and 0 <= minimum slope <= 1, all finite.")
     magnitude = np.abs(np.asarray(x, dtype=np.float64))
     if not np.all(np.isfinite(magnitude)):
         raise ValueError("Detail values must be finite.")
     # Clip before division to avoid overflow for huge inputs and narrow spans.
-    position = np.clip(magnitude, layer.unity_x, layer.minimum_x)
-    t = (position - layer.unity_x) / (layer.minimum_x - layer.unity_x)
+    position = np.clip(magnitude, layer.StrongContrastLimitStart, layer.StrongContrastLimitEnd)
+    t = ((position - layer.StrongContrastLimitStart)
+         / (layer.StrongContrastLimitEnd - layer.StrongContrastLimitStart))
     # Integral of smoothstep's complement, factored to avoid large powers of x.
-    retained = layer.unity_x + (position - layer.unity_x) * (1 - t**2 + 0.5 * t**3)
+    retained = (layer.StrongContrastLimitStart
+                + (position - layer.StrongContrastLimitStart) * (1 - t**2 + 0.5 * t**3))
     ratio = np.divide(retained, magnitude, out=np.ones_like(magnitude),
-                      where=magnitude > layer.unity_x)
-    gain = layer.min_gain + (1 - layer.min_gain) * ratio
-    return np.where(magnitude <= layer.unity_x, 1.0, gain)
+                      where=magnitude > layer.StrongContrastLimitStart)
+    gain = (layer.StrongContrastLimitMinSlope
+            + (1 - layer.StrongContrastLimitMinSlope) * ratio)
+    return np.where(magnitude <= layer.StrongContrastLimitStart, 1.0, gain)
 
 
 def adjust_control(layer, key, value, maximum):
     """Set the floor or move one endpoint, nudging its partner if needed."""
-    if key not in ("unity_x", "minimum_x", "min_gain"):
+    if key not in ("StrongContrastLimitStart", "StrongContrastLimitEnd",
+                   "StrongContrastLimitMinSlope"):
         raise ValueError("Unknown control.")
     if not math.isfinite(value) or not math.isfinite(maximum) or maximum <= 0:
         raise ValueError("Control and slider maximum must be finite; maximum > 0.")
-    if key == "min_gain":
-        return Layer(layer.unity_x, layer.minimum_x, min(max(value, 0.0), 1.0))
+    if key == "StrongContrastLimitMinSlope":
+        return Layer(layer.StrongContrastLimitStart, layer.StrongContrastLimitEnd,
+                     min(max(value, 0.0), 1.0))
     gap = maximum * 1e-4
-    unity, end = layer.unity_x, layer.minimum_x
-    if key == "unity_x":
-        unity = min(max(value, 0.0), maximum - gap)
-        end = max(end, unity + gap)
+    start, end = layer.StrongContrastLimitStart, layer.StrongContrastLimitEnd
+    if key == "StrongContrastLimitStart":
+        start = min(max(value, 0.0), maximum - gap)
+        end = max(end, start + gap)
     else:
         end = min(max(value, gap), maximum)
-        unity = min(unity, end - gap)
-    return Layer(unity, end, layer.min_gain)
+        start = min(start, end - gap)
+    return Layer(start, end, layer.StrongContrastLimitMinSlope)
 
 
 def create_app():
@@ -177,7 +188,7 @@ def create_app():
             self.parameter_groups = ctk.CTkFrame(self.sidebar, fg_color="transparent")
             self.parameter_groups.grid(row=3, column=0, sticky="ew", pady=5)
             self.parameter_groups.grid_columnconfigure(0, weight=1)
-            ctk.CTkLabel(self.sidebar, text="Controls set output slope; the top plot shows output / input.\nSlope decreases smoothly from 1 to minimum gain.\nMinimum gain: 0 = saturation; 1 = unchanged.\nBeyond the second endpoint, output has the selected minimum slope.\nIf endpoints cross, the other endpoint moves to keep their order.",
+            ctk.CTkLabel(self.sidebar, text="Controls set output slope; the top plot shows output / input.\nSlope decreases smoothly from 1 to minimum slope.\nMinimum slope: 0 = saturation; 1 = unchanged.\nBeyond the second endpoint, output has the selected minimum slope.\nIf endpoints cross, the other endpoint moves to keep their order.",
                          justify="left", anchor="w", text_color=colors["muted"]).grid(row=4, column=0, sticky="ew", padx=8)
 
             right = ctk.CTkFrame(self, fg_color=colors["panel"])
@@ -217,13 +228,14 @@ def create_app():
 
         def slider_maximum(self):
             # Changing the viewing range must not change existing endpoints.
-            return max(self.xmax, self.global_values["unity_x"], self.global_values["minimum_x"],
-                       *(layer.minimum_x for layer in self.layers))
+            return max(self.xmax, self.global_values["StrongContrastLimitStart"],
+                       self.global_values["StrongContrastLimitEnd"],
+                       *(layer.StrongContrastLimitEnd for layer in self.layers))
 
         def specs(self):
-            return [("unity_x", "x where output slope is still 1 · decrease starts"),
-                    ("minimum_x", "x where output slope reaches minimum · decrease ends"),
-                    ("min_gain", "Minimum gain (output slope) · 0 to 1")]
+            return [("StrongContrastLimitStart", "Strong contrast limit start · slope decrease begins"),
+                    ("StrongContrastLimitEnd", "Strong contrast limit end · slope decrease ends"),
+                    ("StrongContrastLimitMinSlope", "Strong contrast limit minimum slope · 0 to 1")]
 
         def color(self, index):
             return layer_palette(index / max(1, len(self.layers) - 1))
@@ -235,8 +247,8 @@ def create_app():
             self.layer_controls = [{} for _ in self.layers]
             self.control_maximum = self.slider_maximum()
             for row, (key, label) in enumerate(self.specs()):
-                # Endpoint groups share an x scale; minimum gain uses [0, 1].
-                maximum = 1.0 if key == "min_gain" else self.control_maximum
+                # Endpoint groups share an x scale; minimum slope uses [0, 1].
+                maximum = 1.0 if key == "StrongContrastLimitMinSlope" else self.control_maximum
                 group = ctk.CTkFrame(self.parameter_groups, fg_color=colors["raised"],
                                      border_width=1, border_color=colors["border"])
                 group.grid(row=row, column=0, sticky="ew", padx=4, pady=5)
@@ -307,8 +319,9 @@ def create_app():
                 self.pending = None
             # Sample every transition separately, even when it is very narrow.
             x = np.unique(np.concatenate((np.linspace(0, self.xmax, 1600),
-                *(np.linspace(layer.unity_x, min(layer.minimum_x, self.xmax), 100)
-                  for layer in self.layers if layer.unity_x <= self.xmax))))
+                *(np.linspace(layer.StrongContrastLimitStart,
+                              min(layer.StrongContrastLimitEnd, self.xmax), 100)
+                  for layer in self.layers if layer.StrongContrastLimitStart <= self.xmax))))
             for ax in self.axes:
                 ax.clear()
                 ax.set_facecolor(colors["plot"])
@@ -321,7 +334,7 @@ def create_app():
             for index, layer in enumerate(self.layers):
                 gain = layer_gain(x, layer)
                 self.axes[0].plot(x, gain, color=self.color(index), label=f"L{index + 1}", lw=1.8)
-                endpoints = [layer.unity_x, layer.minimum_x]
+                endpoints = [layer.StrongContrastLimitStart, layer.StrongContrastLimitEnd]
                 endpoint_gain = layer_gain(endpoints, layer)
                 self.axes[0].plot(endpoints, endpoint_gain, linestyle="none",
                                   marker="o", ms=4, color=self.color(index), clip_on=True)
@@ -346,8 +359,8 @@ def create_app():
                                 facecolor=colors["panel"], edgecolor=colors["border"],
                                 labelcolor=colors["text"], framealpha=1)
             self.status.configure(text=f"{len(self.layers)} independent layers · matching curves overlap. "
-                                  "Output slope transitions smoothly from 1 to minimum gain.\n"
-                                  "Output = input × gain never decreases. Zero minimum gain gives saturation. "
+                                  "Output slope transitions smoothly from 1 to minimum slope.\n"
+                                  "Output = input × gain never decreases. Zero minimum slope gives saturation. "
                                   "Raw magnitudes; no percentile normalization.")
             self.canvas.draw_idle()
 
@@ -367,7 +380,7 @@ def create_app():
 def self_test():
     """Exercise the numerical behavior without a GUI or VSOLImage."""
     x = np.array([-100., -4., -3., -2., 0., 2., 3., 4., 100.])
-    layer = Layer(unity_x=2, minimum_x=4)
+    layer = Layer(StrongContrastLimitStart=2, StrongContrastLimitEnd=4)
     gain = layer_gain(x, layer)
     np.testing.assert_allclose(gain, gain[::-1])
     assert np.all(gain[np.abs(x) <= 2] == 1)
@@ -394,11 +407,13 @@ def self_test():
     # Dragging either slider through its partner or to a limit stays valid.
     for maximum in (1e-6, 4, 1e6):
         current = Layer(maximum / 4, maximum * 3 / 4)
-        for key in ("unity_x", "minimum_x"):
+        for key in ("StrongContrastLimitStart", "StrongContrastLimitEnd"):
             for value in (0, maximum, maximum / 2, -maximum, maximum * 2):
                 current = adjust_control(current, key, value, maximum)
-                assert 0 <= current.unity_x < current.minimum_x <= maximum
-                endpoint_gain = layer_gain([current.unity_x, current.minimum_x], current)
+                assert (0 <= current.StrongContrastLimitStart
+                        < current.StrongContrastLimitEnd <= maximum)
+                endpoint_gain = layer_gain(
+                    [current.StrongContrastLimitStart, current.StrongContrastLimitEnd], current)
                 assert endpoint_gain[0] == 1
                 assert 0 < endpoint_gain[1] <= 1
     for invalid in (Layer(2, 2), Layer(4, 2), Layer(-1, 2), Layer(0, math.inf)):
@@ -432,19 +447,19 @@ def self_test():
         np.testing.assert_allclose(
             ((3 + h) * layer_gain(3 + h, layer) - (3 - h) * layer_gain(3 - h, layer)) / (2 * h),
             (1 + floor) / 2, atol=1e-9)
-        for key in ("unity_x", "minimum_x"):
-            assert adjust_control(layer, key, 3, 4).min_gain == floor
+        for key in ("StrongContrastLimitStart", "StrongContrastLimitEnd"):
+            assert adjust_control(layer, key, 3, 4).StrongContrastLimitMinSlope == floor
         for new_floor in (-1, 0, 0.4, 1, 2):
-            moved = adjust_control(layer, "min_gain", new_floor, 4)
-            assert (moved.unity_x, moved.minimum_x) == (2, 4)
-            assert moved.min_gain == min(max(new_floor, 0), 1)
+            moved = adjust_control(layer, "StrongContrastLimitMinSlope", new_floor, 4)
+            assert (moved.StrongContrastLimitStart, moved.StrongContrastLimitEnd) == (2, 4)
+            assert moved.StrongContrastLimitMinSlope == min(max(new_floor, 0), 1)
     for floor in (-0.1, 1.1, math.nan, math.inf):
         try:
             layer_gain(x, Layer(2, 4, floor))
         except ValueError:
             pass
         else:
-            raise AssertionError("Invalid minimum gain was accepted")
+            raise AssertionError("Invalid minimum slope was accepted")
     # Pointwise evaluation is finite and independent of sample order, even at extremes.
     for layer in (Layer(0, 1e-300), Layer(2, 4), Layer(1e308, 1.5e308)):
         values = np.array([0, 1e-300, 3, 1e308, np.finfo(float).max])
